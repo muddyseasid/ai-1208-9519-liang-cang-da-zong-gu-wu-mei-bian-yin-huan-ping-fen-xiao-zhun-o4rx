@@ -1,0 +1,14 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "granary-spoil-stat"
+version = "0.1.0"
+description = "Streaming granary spoilage probability calibration, late lab assay retroactive alignment, and ventilation arbitration using Python 3.11 stdlib."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+granary-spoil-stat = "granary_spoil_stat.cli:main"

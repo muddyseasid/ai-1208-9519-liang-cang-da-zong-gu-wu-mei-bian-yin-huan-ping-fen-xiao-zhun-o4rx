@@ -1,0 +1,98 @@
+{
+  "version_tag": "grain-policy-2026.1",
+  "grain_baselines": {
+    "wheat": {
+      "temp_mean_c": 18.0,
+      "temp_scale_c": 4.5,
+      "moisture_mean_pct": 12.5,
+      "moisture_scale_pct": 1.1,
+      "co2_mean_ppm": 650.0,
+      "co2_scale_ppm": 220.0,
+      "unit_price_cny_per_ton": 2850.0,
+      "safe_moisture_cap_pct": 13.5
+    },
+    "corn": {
+      "temp_mean_c": 16.5,
+      "temp_scale_c": 4.2,
+      "moisture_mean_pct": 13.8,
+      "moisture_scale_pct": 1.25,
+      "co2_mean_ppm": 720.0,
+      "co2_scale_ppm": 260.0,
+      "unit_price_cny_per_ton": 2480.0,
+      "safe_moisture_cap_pct": 14.5
+    },
+    "paddy_rice": {
+      "temp_mean_c": 17.5,
+      "temp_scale_c": 3.8,
+      "moisture_mean_pct": 13.2,
+      "moisture_scale_pct": 1.0,
+      "co2_mean_ppm": 600.0,
+      "co2_scale_ppm": 200.0,
+      "unit_price_cny_per_ton": 3120.0,
+      "safe_moisture_cap_pct": 14.0
+    },
+    "soybean": {
+      "temp_mean_c": 15.0,
+      "temp_scale_c": 4.0,
+      "moisture_mean_pct": 11.8,
+      "moisture_scale_pct": 0.95,
+      "co2_mean_ppm": 580.0,
+      "co2_scale_ppm": 190.0,
+      "unit_price_cny_per_ton": 4450.0,
+      "safe_moisture_cap_pct": 12.5
+    }
+  },
+  "assay_correction": {
+    "min_propensity": 0.05,
+    "prior_strength": 6.0,
+    "default_prior_rate": 0.08,
+    "max_weight_ratio": 12.0,
+    "default_bin_propensity": 0.25
+  },
+  "calibration": {
+    "temperature": 1.15,
+    "slope": 1.05,
+    "intercept": -0.35,
+    "feature_weights": {
+      "temp_z": 0.95,
+      "moisture_z": 1.35,
+      "co2_z": 1.10,
+      "temp_moisture_cov_z": 0.40
+    },
+    "piecewise_knots": [
+      [0.0, 0.01],
+      [0.15, 0.12],
+      [0.35, 0.31],
+      [0.55, 0.54],
+      [0.75, 0.77],
+      [0.90, 0.91],
+      [1.0, 0.99]
+    ],
+    "ood_z_threshold": 5.5,
+    "ood_norm_threshold": 7.5,
+    "ood_prob_cap": 0.65,
+    "ood_prob_floor": 0.35
+  },
+  "drift": {
+    "window_seconds": 604800,
+    "min_window_samples": 12,
+    "histogram_bins": 8,
+    "warn_divergence": 0.12,
+    "critical_divergence": 0.28,
+    "warn_mean_shift": 1.0,
+    "critical_mean_shift": 2.0
+  },
+  "arbitration": {
+    "salvage_loss_ratio": 0.32,
+    "aerate_low_cost_cny_per_ton": 3.5,
+    "aerate_intensive_cost_cny_per_ton": 11.0,
+    "fumigate_cost_cny_per_ton": 28.0,
+    "aerate_low_risk_reduction": 0.38,
+    "aerate_intensive_risk_reduction": 0.72,
+    "fumigate_risk_reduction": 0.94,
+    "watch_prob_floor": 0.12,
+    "intensive_prob_floor": 0.35,
+    "fumigate_prob_floor": 0.68,
+    "drift_margin_tightening": 0.08
+  }
+}
