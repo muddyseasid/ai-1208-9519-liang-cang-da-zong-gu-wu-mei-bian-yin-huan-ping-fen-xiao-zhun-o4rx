@@ -4,12 +4,15 @@ import copy
 import json
 import os
 import tempfile
+import threading
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any, Iterable, Iterator, Mapping
 
 from granary_spoil_stat.assay_delay_corrector import (
     AssayDelayCorrector,
     BinRiskPrior,
+    BinRiskPriorBounds,
     RetroactiveAlignmentResult,
 )
 from granary_spoil_stat.bin_sensor_ingestor import (
@@ -67,6 +70,55 @@ def load_default_policy(config_path: str | Path | None = None) -> dict[str, Any]
     raise FileNotFoundError("Could not locate config/defaults.json")
 
 
+class _VersionGate:
+    """Writer-preference read/write gate keeping scores and orders on one version.
+
+    Evaluations (readers) always run against a single ``(policy_version,
+    state_epoch)`` snapshot: a version switch can only happen between two
+    evaluations, never in the middle of one. Writers (policy publish/rollback,
+    assay revision/retraction) wait for in-flight readers and block new ones
+    only for the duration of the switch, so scoring requests keep being served
+    instead of failing on stale-version errors.
+    """
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._readers = 0
+        self._writer_active = False
+        self._writers_waiting = 0
+
+    @contextmanager
+    def read(self) -> Iterator[None]:
+        with self._cond:
+            while self._writer_active or self._writers_waiting > 0:
+                self._cond.wait()
+            self._readers += 1
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._readers -= 1
+                if self._readers == 0:
+                    self._cond.notify_all()
+
+    @contextmanager
+    def write(self) -> Iterator[None]:
+        with self._cond:
+            self._writers_waiting += 1
+            try:
+                while self._writer_active or self._readers > 0:
+                    self._cond.wait()
+                self._writer_active = True
+            finally:
+                self._writers_waiting -= 1
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._writer_active = False
+                self._cond.notify_all()
+
+
 class GranarySpoilCoordinator:
     """End-to-end orchestrator propagating consistent policy versions across all eight subsystems."""
 
@@ -95,6 +147,7 @@ class GranarySpoilCoordinator:
         self.arbiter = VentilationArbiter(self.wal)
 
         self._raw_history: list[tuple[IngestedTelemetry, bool, bool | None]] = []
+        self._gate = _VersionGate()
 
     @property
     def data_dir(self) -> Path:
@@ -109,28 +162,29 @@ class GranarySpoilCoordinator:
         as_drift_reference: bool = False,
         spoilage_label: bool | None = None,
     ) -> dict[str, Any]:
-        ingested = self.ingestor.ingest_telemetry(raw)
-        canonical = self.normalizer.to_canonical(ingested)
-        self.moments.update_reading(
-            bin_id=ingested.bin_id,
-            temp_c=canonical.temp_c,
-            moisture_pct=canonical.moisture_pct,
-            co2_ppm=canonical.co2_ppm,
-            missing_channels=ingested.missing_count,
-            fault_channels=ingested.fault_count,
-        )
-        bundle = self.moments.snapshot_bin(ingested.bin_id)
-        features = self.normalizer.transform_reading(ingested, moment_bundle=bundle)
-        obs = self.drift_monitor.observation_from_features(
-            features,
-            spoilage_label=spoilage_label,
-        )
-        self.drift_monitor.record_observation(obs, as_reference=as_drift_reference)
-        self._raw_history.append((ingested, as_drift_reference, spoilage_label))
-        return {
-            "telemetry": ingested.to_dict(),
-            "features": features.to_dict(),
-        }
+        with self._gate.read():
+            ingested = self.ingestor.ingest_telemetry(raw)
+            canonical = self.normalizer.to_canonical(ingested)
+            self.moments.update_reading(
+                bin_id=ingested.bin_id,
+                temp_c=canonical.temp_c,
+                moisture_pct=canonical.moisture_pct,
+                co2_ppm=canonical.co2_ppm,
+                missing_channels=ingested.missing_count,
+                fault_channels=ingested.fault_count,
+            )
+            bundle = self.moments.snapshot_bin(ingested.bin_id)
+            features = self.normalizer.transform_reading(ingested, moment_bundle=bundle)
+            obs = self.drift_monitor.observation_from_features(
+                features,
+                spoilage_label=spoilage_label,
+            )
+            self.drift_monitor.record_observation(obs, as_reference=as_drift_reference)
+            self._raw_history.append((ingested, as_drift_reference, spoilage_label))
+            return {
+                "telemetry": ingested.to_dict(),
+                "features": features.to_dict(),
+            }
 
     def ingest_telemetry_batch(
         self,
@@ -143,31 +197,32 @@ class GranarySpoilCoordinator:
         ]
 
     def submit_assay(self, receipt: AssayReceiptInput) -> dict[str, Any]:
-        normalized = self.ingestor.register_assay(receipt)
-        entry, token = self.wal.record_assay_revision(
-            assay_id=normalized.assay_id,
-            bin_id=normalized.bin_id,
-            grain_type=GrainType.parse(normalized.grain_type).value,
-            sample_event_ts=normalized.sample_event_ts,
-            lab_arrival_ts=normalized.lab_arrival_ts,
-            mold_cfu_g=normalized.mold_cfu_g,
-            aflatoxin_ppb=normalized.aflatoxin_ppb,
-            spoilage_confirmed=normalized.spoilage_confirmed,
-            stratum_propensity=normalized.stratum_propensity,
-            reason=normalized.reason,
-        )
-        alignment = self.delay_corrector.realign_after_revision(
-            bin_id=entry.bin_id,
-            grain_type=entry.grain_type,
-            as_of_ts=entry.lab_arrival_ts,
-        )
-        if alignment.baseline_refresh_required:
-            self._rebuild_drift_baselines(grain_filter=entry.grain_type)
-        return {
-            "assay": entry.to_dict(),
-            "epoch_token": token.to_dict(),
-            "alignment": alignment.to_dict(),
-        }
+        with self._gate.write():
+            normalized = self.ingestor.register_assay(receipt)
+            entry, token = self.wal.record_assay_revision(
+                assay_id=normalized.assay_id,
+                bin_id=normalized.bin_id,
+                grain_type=GrainType.parse(normalized.grain_type).value,
+                sample_event_ts=normalized.sample_event_ts,
+                lab_arrival_ts=normalized.lab_arrival_ts,
+                mold_cfu_g=normalized.mold_cfu_g,
+                aflatoxin_ppb=normalized.aflatoxin_ppb,
+                spoilage_confirmed=normalized.spoilage_confirmed,
+                stratum_propensity=normalized.stratum_propensity,
+                reason=normalized.reason,
+            )
+            alignment = self.delay_corrector.realign_after_revision(
+                bin_id=entry.bin_id,
+                grain_type=entry.grain_type,
+                as_of_ts=entry.lab_arrival_ts,
+            )
+            if alignment.baseline_refresh_required:
+                self._rebuild_drift_baselines(grain_filter=entry.grain_type)
+            return {
+                "assay": entry.to_dict(),
+                "epoch_token": token.to_dict(),
+                "alignment": alignment.to_dict(),
+            }
 
     def retract_assay(
         self,
@@ -175,19 +230,24 @@ class GranarySpoilCoordinator:
         as_of_ts: float,
         reason: str = "reagent_contamination",
     ) -> dict[str, Any]:
-        entry, token = self.wal.retract_assay(assay_id, reason=reason)
-        self.ingestor.mark_assay_retracted(assay_id, reason=reason)
-        alignment = self.delay_corrector.realign_after_revision(
-            bin_id=entry.bin_id,
-            grain_type=entry.grain_type,
-            as_of_ts=as_of_ts,
-        )
-        self._rebuild_drift_baselines(grain_filter=entry.grain_type)
-        return {
-            "retracted_assay": entry.to_dict(),
-            "epoch_token": token.to_dict(),
-            "alignment": alignment.to_dict(),
-        }
+        with self._gate.write():
+            entry, token = self.wal.retract_assay(
+                assay_id,
+                reason=reason,
+                voided_at_ts=float(as_of_ts),
+            )
+            self.ingestor.mark_assay_retracted(assay_id, reason=reason)
+            alignment = self.delay_corrector.realign_after_revision(
+                bin_id=entry.bin_id,
+                grain_type=entry.grain_type,
+                as_of_ts=as_of_ts,
+            )
+            self._rebuild_drift_baselines(grain_filter=entry.grain_type)
+            return {
+                "retracted_assay": entry.to_dict(),
+                "epoch_token": token.to_dict(),
+                "alignment": alignment.to_dict(),
+            }
 
     def _rebuild_drift_baselines(self, grain_filter: str | None = None) -> int:
         ref_groups: dict[str, list[DriftObservation]] = {}
@@ -221,18 +281,19 @@ class GranarySpoilCoordinator:
         expected_version: int,
         note: str = "",
     ) -> dict[str, Any]:
-        record, token = self.wal.publish_policy(
-            params=params,
-            version_tag=version_tag,
-            expected_version=expected_version,
-            note=note,
-        )
-        rebuilt = self._rebuild_drift_baselines()
-        return {
-            "policy": record.to_dict(),
-            "epoch_token": token.to_dict(),
-            "rebuilt_drift_observations": rebuilt,
-        }
+        with self._gate.write():
+            record, token = self.wal.publish_policy(
+                params=params,
+                version_tag=version_tag,
+                expected_version=expected_version,
+                note=note,
+            )
+            rebuilt = self._rebuild_drift_baselines()
+            return {
+                "policy": record.to_dict(),
+                "epoch_token": token.to_dict(),
+                "rebuilt_drift_observations": rebuilt,
+            }
 
     def rollback_policy(
         self,
@@ -240,17 +301,18 @@ class GranarySpoilCoordinator:
         expected_version: int,
         note: str = "rollback",
     ) -> dict[str, Any]:
-        record, token = self.wal.rollback_policy(
-            target_version=target_version,
-            expected_version=expected_version,
-            note=note,
-        )
-        rebuilt = self._rebuild_drift_baselines()
-        return {
-            "policy": record.to_dict(),
-            "epoch_token": token.to_dict(),
-            "rebuilt_drift_observations": rebuilt,
-        }
+        with self._gate.write():
+            record, token = self.wal.rollback_policy(
+                target_version=target_version,
+                expected_version=expected_version,
+                note=note,
+            )
+            rebuilt = self._rebuild_drift_baselines()
+            return {
+                "policy": record.to_dict(),
+                "epoch_token": token.to_dict(),
+                "rebuilt_drift_observations": rebuilt,
+            }
 
     def evaluate_bin(
         self,
@@ -260,6 +322,28 @@ class GranarySpoilCoordinator:
         channel_affine: Mapping[str, AffineScaleSpec] | None = None,
         supersedes_ticket_id: str | None = None,
         persist: bool = True,
+        prior_override: BinRiskPrior | None = None,
+    ) -> dict[str, Any]:
+        with self._gate.read():
+            return self._evaluate_bin_impl(
+                bin_id,
+                as_of_ts,
+                grain_tons=grain_tons,
+                channel_affine=channel_affine,
+                supersedes_ticket_id=supersedes_ticket_id,
+                persist=persist,
+                prior_override=prior_override,
+            )
+
+    def _evaluate_bin_impl(
+        self,
+        bin_id: str,
+        as_of_ts: float,
+        grain_tons: float | None = None,
+        channel_affine: Mapping[str, AffineScaleSpec] | None = None,
+        supersedes_ticket_id: str | None = None,
+        persist: bool = True,
+        prior_override: BinRiskPrior | None = None,
     ) -> dict[str, Any]:
         causal_records = self.ingestor.causal_telemetry(bin_id, as_of_ts)
         if not causal_records:
@@ -283,11 +367,14 @@ class GranarySpoilCoordinator:
             moment_bundle=bundle,
             channel_affine=channel_affine,
         )
-        prior: BinRiskPrior = self.delay_corrector.estimate_bin_prior(
-            bin_id=bin_id,
-            grain_type=latest.grain_type,
-            as_of_ts=as_of_ts,
-        )
+        if prior_override is None:
+            prior: BinRiskPrior = self.delay_corrector.estimate_bin_prior(
+                bin_id=bin_id,
+                grain_type=latest.grain_type,
+                as_of_ts=as_of_ts,
+            )
+        else:
+            prior = prior_override
         assessment: CalibratedSpoilageAssessment = self.calibrator.assess(features, prior=prior)
         drift: DriftReport = self.drift_monitor.evaluate_drift(
             grain_type=latest.grain_type.value,
@@ -313,18 +400,99 @@ class GranarySpoilCoordinator:
             "decision": decision.to_dict(),
         }
 
+    def triage_issuance(
+        self,
+        bin_ids: Iterable[str],
+        as_of_ts: float,
+        grain_tons: float | None = None,
+        persist_signed: bool = True,
+    ) -> dict[str, Any]:
+        """Decide which bins may be signed now while assay receipts are incomplete.
+
+        A bin is cleared for immediate signing only when its ventilation action
+        is provably insensitive to every still-pending lab receipt: the action
+        chosen under the optimistic envelope (all pending assays negative) must
+        equal the one under the pessimistic envelope (all positive). Bins whose
+        action could flip are held back with their pending assay ids and the
+        earliest expected receipt time, so the shift handover neither stalls
+        ventilation on stable bins nor locks in a wrong fan level on borderline
+        ones.
+        """
+        with self._gate.read():
+            sign_now: list[dict[str, Any]] = []
+            await_assays: list[dict[str, Any]] = []
+            skipped: list[dict[str, Any]] = []
+            for bin_id in bin_ids:
+                if not self.ingestor.causal_telemetry(bin_id, as_of_ts):
+                    skipped.append({"bin_id": bin_id, "reason": "no_causal_telemetry"})
+                    continue
+                current = self._evaluate_bin_impl(
+                    bin_id, as_of_ts=as_of_ts, grain_tons=grain_tons, persist=False
+                )
+                grain_type = current["assessment"]["grain_type"]
+                bounds: BinRiskPriorBounds = self.delay_corrector.estimate_bin_prior_bounds(
+                    bin_id=bin_id,
+                    grain_type=grain_type,
+                    as_of_ts=as_of_ts,
+                )
+                low_eval = self._evaluate_bin_impl(
+                    bin_id,
+                    as_of_ts=as_of_ts,
+                    grain_tons=grain_tons,
+                    persist=False,
+                    prior_override=bounds.lower,
+                )
+                high_eval = self._evaluate_bin_impl(
+                    bin_id,
+                    as_of_ts=as_of_ts,
+                    grain_tons=grain_tons,
+                    persist=False,
+                    prior_override=bounds.upper,
+                )
+                action_low = low_eval["decision"]["action"]
+                action_high = high_eval["decision"]["action"]
+                entry: dict[str, Any] = {
+                    "bin_id": bin_id,
+                    "current_action": current["decision"]["action"],
+                    "current_calibrated_prob": current["assessment"]["calibrated_prob"],
+                    "action_if_all_pending_negative": action_low,
+                    "action_if_all_pending_positive": action_high,
+                    "prob_if_all_pending_negative": low_eval["assessment"]["calibrated_prob"],
+                    "prob_if_all_pending_positive": high_eval["assessment"]["calibrated_prob"],
+                    "pending_assay_ids": list(bounds.pending_assay_ids),
+                    "earliest_pending_arrival_ts": bounds.earliest_pending_arrival_ts,
+                }
+                if action_low == action_high:
+                    signed = None
+                    if persist_signed:
+                        signed = self._evaluate_bin_impl(
+                            bin_id, as_of_ts=as_of_ts, grain_tons=grain_tons, persist=True
+                        )["decision"]
+                    entry["signed_decision"] = signed
+                    sign_now.append(entry)
+                else:
+                    await_assays.append(entry)
+            return {
+                "as_of_ts": float(as_of_ts),
+                "epoch_token": self.wal.current_epoch_token().to_dict(),
+                "sign_now": sign_now,
+                "await_assays": await_assays,
+                "skipped": skipped,
+            }
+
     def drift_summary(self, as_of_ts: float, grain_type: str | None = None) -> dict[str, Any]:
-        token = self.wal.current_epoch_token()
-        grains = [grain_type.strip().lower()] if grain_type else self.drift_monitor.tracked_grain_types()
-        reports = {
-            grain: self.drift_monitor.evaluate_drift(grain, as_of_ts=as_of_ts).to_dict()
-            for grain in grains
-        }
-        return {
-            "as_of_ts": float(as_of_ts),
-            "epoch_token": token.to_dict(),
-            "reports": reports,
-        }
+        with self._gate.read():
+            token = self.wal.current_epoch_token()
+            grains = [grain_type.strip().lower()] if grain_type else self.drift_monitor.tracked_grain_types()
+            reports = {
+                grain: self.drift_monitor.evaluate_drift(grain, as_of_ts=as_of_ts).to_dict()
+                for grain in grains
+            }
+            return {
+                "as_of_ts": float(as_of_ts),
+                "epoch_token": token.to_dict(),
+                "reports": reports,
+            }
 
     def policy_summary(self) -> dict[str, Any]:
         active: PolicyVersionRecord = self.wal.get_active_policy()

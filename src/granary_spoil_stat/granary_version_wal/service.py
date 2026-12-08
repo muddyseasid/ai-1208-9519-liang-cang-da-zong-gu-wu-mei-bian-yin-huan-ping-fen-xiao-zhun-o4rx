@@ -91,6 +91,7 @@ class GranaryVersionWal:
                     policy_version INTEGER NOT NULL,
                     created_at REAL NOT NULL,
                     reason TEXT NOT NULL DEFAULT '',
+                    voided_at_ts REAL,
                     PRIMARY KEY (assay_id, revision_no)
                 );
                 CREATE INDEX IF NOT EXISTS idx_assay_bin_causal
@@ -124,6 +125,14 @@ class GranaryVersionWal:
                     ON intervention_ledger (bin_id, event_ts DESC);
                 """
             )
+            self._migrate_schema_locked(cur)
+
+    def _migrate_schema_locked(self, cur: sqlite3.Cursor) -> None:
+        assay_cols = {
+            str(row["name"]) for row in cur.execute("PRAGMA table_info(assay_revisions)").fetchall()
+        }
+        if "voided_at_ts" not in assay_cols:
+            cur.execute("ALTER TABLE assay_revisions ADD COLUMN voided_at_ts REAL")
 
     def close(self) -> None:
         with self._lock:
@@ -188,6 +197,7 @@ class GranaryVersionWal:
         )
 
     def _row_to_assay(self, row: sqlite3.Row) -> AssayRevisionEntry:
+        voided = row["voided_at_ts"] if "voided_at_ts" in row.keys() else None
         return AssayRevisionEntry(
             assay_id=str(row["assay_id"]),
             revision_no=int(row["revision_no"]),
@@ -203,6 +213,7 @@ class GranaryVersionWal:
             policy_version=int(row["policy_version"]),
             created_at=float(row["created_at"]),
             reason=str(row["reason"]),
+            voided_at_ts=None if voided is None else float(voided),
         )
 
     def _row_to_intervention(self, row: sqlite3.Row, replayed: bool = False) -> InterventionSnapshot:
@@ -390,6 +401,46 @@ class GranaryVersionWal:
             (bin_id, float(row["max_ev"]), float(row["max_arr"]), cnt, now),
         )
 
+    def _rerank_assay_revisions_locked(self, assay_id: str) -> None:
+        """Recompute per-assay revision statuses from business time.
+
+        The revision with the greatest ``(lab_arrival_ts, revision_no)`` among
+        non-retracted rows becomes ACTIVE; every other non-retracted row becomes
+        SUPERSEDED. Ranking by business time keeps the ledger consistent even
+        when correction slips are replayed out of arrival order.
+        """
+        rows = self._conn.execute(
+            """
+            SELECT revision_no, lab_arrival_ts FROM assay_revisions
+            WHERE assay_id = ? AND status != ?
+            """,
+            (assay_id, AssayRevisionStatus.RETRACTED.value),
+        ).fetchall()
+        if not rows:
+            return
+        top_rev = max(
+            ((float(r["lab_arrival_ts"]), int(r["revision_no"])) for r in rows),
+        )[1]
+        self._conn.execute(
+            """
+            UPDATE assay_revisions SET status = ?
+            WHERE assay_id = ? AND status != ? AND revision_no != ?
+            """,
+            (
+                AssayRevisionStatus.SUPERSEDED.value,
+                assay_id,
+                AssayRevisionStatus.RETRACTED.value,
+                top_rev,
+            ),
+        )
+        self._conn.execute(
+            """
+            UPDATE assay_revisions SET status = ?
+            WHERE assay_id = ? AND revision_no = ?
+            """,
+            (AssayRevisionStatus.ACTIVE.value, assay_id, top_rev),
+        )
+
     def record_assay_revision(
         self,
         assay_id: str,
@@ -415,21 +466,13 @@ class GranaryVersionWal:
                     (assay_id,),
                 ).fetchone()
                 next_rev = 1 if (prev is None or prev["mr"] is None) else int(prev["mr"]) + 1
-                if next_rev > 1:
-                    self._conn.execute(
-                        """
-                        UPDATE assay_revisions SET status = ?
-                        WHERE assay_id = ? AND status = ?
-                        """,
-                        (AssayRevisionStatus.SUPERSEDED.value, assay_id, AssayRevisionStatus.ACTIVE.value),
-                    )
                 self._conn.execute(
                     """
                     INSERT INTO assay_revisions (
                         assay_id, revision_no, bin_id, grain_type, sample_event_ts, lab_arrival_ts,
                         mold_cfu_g, aflatoxin_ppb, spoilage_confirmed, stratum_propensity,
-                        status, policy_version, created_at, reason
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        status, policy_version, created_at, reason, voided_at_ts
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
                     """,
                     (
                         assay_id,
@@ -448,6 +491,7 @@ class GranaryVersionWal:
                         reason,
                     ),
                 )
+                self._rerank_assay_revisions_locked(assay_id)
                 self._recompute_watermark_locked(bin_id, now)
                 next_epoch = self._bump_epoch_locked(active.version, now)
                 self._conn.execute("COMMIT")
@@ -464,8 +508,10 @@ class GranaryVersionWal:
         self,
         assay_id: str,
         reason: str = "reagent_contamination",
+        voided_at_ts: float | None = None,
     ) -> tuple[AssayRevisionEntry, StateEpochToken]:
         now = time.time()
+        voided_ts = now if voided_at_ts is None else float(voided_at_ts)
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
@@ -482,12 +528,21 @@ class GranaryVersionWal:
                     raise AssayNotFoundError(f"Active assay {assay_id} not found")
                 rev_no = int(row["revision_no"])
                 bin_id = str(row["bin_id"])
+                # Void every revision of the assay at the same business instant so
+                # that as-of queries before voided_at_ts still see the assay exactly
+                # as it was, while queries at or after it see the assay as voided.
                 self._conn.execute(
                     """
-                    UPDATE assay_revisions SET status = ?, reason = ?
-                    WHERE assay_id = ? AND revision_no = ?
+                    UPDATE assay_revisions SET status = ?, reason = ?, voided_at_ts = ?
+                    WHERE assay_id = ? AND status != ?
                     """,
-                    (AssayRevisionStatus.RETRACTED.value, reason, assay_id, rev_no),
+                    (
+                        AssayRevisionStatus.RETRACTED.value,
+                        reason,
+                        voided_ts,
+                        assay_id,
+                        AssayRevisionStatus.RETRACTED.value,
+                    ),
                 )
                 self._recompute_watermark_locked(bin_id, now)
                 next_epoch = self._bump_epoch_locked(active_policy.version, now)
@@ -511,6 +566,10 @@ class GranaryVersionWal:
         as_of_ts: float | None = None,
         active_only: bool = True,
     ) -> list[AssayRevisionEntry]:
+        if as_of_ts is not None:
+            return self._list_assay_revisions_as_of(
+                float(as_of_ts), bin_id=bin_id, grain_type=grain_type
+            )
         clauses: list[str] = []
         args: list[Any] = []
         if active_only:
@@ -522,11 +581,81 @@ class GranaryVersionWal:
         if grain_type is not None:
             clauses.append("grain_type = ?")
             args.append(grain_type)
-        if as_of_ts is not None:
-            clauses.append("sample_event_ts <= ? AND lab_arrival_ts <= ?")
-            args.extend([float(as_of_ts), float(as_of_ts)])
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         sql = f"SELECT * FROM assay_revisions {where_sql} ORDER BY sample_event_ts ASC, revision_no ASC"
+        with self._lock:
+            rows = self._conn.execute(sql, args).fetchall()
+            return [self._row_to_assay(r) for r in rows]
+
+    def _list_assay_revisions_as_of(
+        self,
+        as_of_ts: float,
+        bin_id: str | None = None,
+        grain_type: str | None = None,
+    ) -> list[AssayRevisionEntry]:
+        """Bitemporal visibility: the revision of each assay in effect at ``as_of_ts``.
+
+        For every assay, the visible revision is the one with the greatest
+        ``(lab_arrival_ts, revision_no)`` among revisions already sampled and
+        arrived by ``as_of_ts`` — regardless of its current ledger status, so a
+        later correction slip never rewrites the past. The assay is hidden only
+        when that revision was voided at or before ``as_of_ts`` (retractions
+        carry the business time at which they became known).
+        """
+        clauses = ["sample_event_ts <= ?", "lab_arrival_ts <= ?"]
+        args: list[Any] = [as_of_ts, as_of_ts]
+        if bin_id is not None:
+            clauses.append("bin_id = ?")
+            args.append(bin_id)
+        if grain_type is not None:
+            clauses.append("grain_type = ?")
+            args.append(grain_type)
+        sql = f"SELECT * FROM assay_revisions WHERE {' AND '.join(clauses)}"
+        with self._lock:
+            rows = self._conn.execute(sql, args).fetchall()
+        latest: dict[str, AssayRevisionEntry] = {}
+        for row in rows:
+            entry = self._row_to_assay(row)
+            prev = latest.get(entry.assay_id)
+            if prev is None or (entry.lab_arrival_ts, entry.revision_no) >= (
+                prev.lab_arrival_ts,
+                prev.revision_no,
+            ):
+                latest[entry.assay_id] = entry
+        visible = [
+            entry
+            for entry in latest.values()
+            if not self._is_voided_at(entry, as_of_ts)
+        ]
+        visible.sort(key=lambda e: (e.sample_event_ts, e.revision_no, e.assay_id))
+        return visible
+
+    @staticmethod
+    def _is_voided_at(entry: AssayRevisionEntry, as_of_ts: float) -> bool:
+        if entry.status != AssayRevisionStatus.RETRACTED:
+            return False
+        # Legacy rows voided before voided_at_ts existed count as always voided.
+        return entry.voided_at_ts is None or entry.voided_at_ts <= as_of_ts
+
+    def list_pending_assays(
+        self,
+        as_of_ts: float,
+        bin_id: str | None = None,
+        grain_type: str | None = None,
+    ) -> list[AssayRevisionEntry]:
+        """Active assays already sampled but whose lab receipt is still pending at ``as_of_ts``."""
+        clauses = ["status = ?", "sample_event_ts <= ?", "lab_arrival_ts > ?"]
+        args: list[Any] = [AssayRevisionStatus.ACTIVE.value, float(as_of_ts), float(as_of_ts)]
+        if bin_id is not None:
+            clauses.append("bin_id = ?")
+            args.append(bin_id)
+        if grain_type is not None:
+            clauses.append("grain_type = ?")
+            args.append(grain_type)
+        sql = (
+            f"SELECT * FROM assay_revisions WHERE {' AND '.join(clauses)} "
+            "ORDER BY lab_arrival_ts ASC, assay_id ASC"
+        )
         with self._lock:
             rows = self._conn.execute(sql, args).fetchall()
             return [self._row_to_assay(r) for r in rows]

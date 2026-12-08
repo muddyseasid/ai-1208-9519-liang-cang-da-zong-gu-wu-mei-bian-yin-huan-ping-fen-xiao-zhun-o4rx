@@ -111,6 +111,8 @@ class AssayRevisionEntry:
     policy_version: int
     created_at: float
     reason: str = ""
+    # Business time at which a retraction became known; None while not voided.
+    voided_at_ts: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -128,6 +130,7 @@ class AssayRevisionEntry:
             "policy_version": self.policy_version,
             "created_at": self.created_at,
             "reason": self.reason,
+            "voided_at_ts": self.voided_at_ts,
         }
 
 

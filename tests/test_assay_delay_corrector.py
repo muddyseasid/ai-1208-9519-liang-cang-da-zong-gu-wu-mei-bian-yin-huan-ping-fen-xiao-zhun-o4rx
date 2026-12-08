@@ -109,12 +109,37 @@ class TestAssayDelayCorrector(unittest.TestCase):
         before = self.corrector.estimate_bin_prior("BIN-RET", "paddy_rice", as_of_ts=3000.0)
         self.assertEqual(before.raw_positive_count, 1)
 
-        self.wal.retract_assay("LAB-RET-1", reason="reagent_error")
+        self.wal.retract_assay("LAB-RET-1", reason="reagent_error", voided_at_ts=2500.0)
         realign = self.corrector.realign_after_revision("BIN-RET", "paddy_rice", as_of_ts=3000.0)
         self.assertTrue(realign.baseline_refresh_required)
         self.assertEqual(realign.active_causal_count, 0)
         self.assertEqual(realign.retracted_count, 1)
         self.assertLess(realign.updated_rate, before.shrunk_rate)
+
+    def test_retraction_is_void_only_after_voided_at_ts(self) -> None:
+        self.wal.record_assay_revision(
+            assay_id="LAB-BT-1",
+            bin_id="BIN-BT",
+            grain_type="paddy_rice",
+            sample_event_ts=1000.0,
+            lab_arrival_ts=2000.0,
+            mold_cfu_g=3e5,
+            aflatoxin_ppb=20.0,
+            spoilage_confirmed=True,
+            stratum_propensity=0.25,
+        )
+        pre_void = self.corrector.estimate_bin_prior("BIN-BT", "paddy_rice", as_of_ts=2200.0)
+        self.wal.retract_assay("LAB-BT-1", reason="reagent_error", voided_at_ts=2500.0)
+
+        # Re-querying a moment before the void must reproduce the original estimate.
+        replayed_pre_void = self.corrector.estimate_bin_prior("BIN-BT", "paddy_rice", as_of_ts=2200.0)
+        self.assertEqual(replayed_pre_void.raw_assay_count, 1)
+        self.assertAlmostEqual(replayed_pre_void.shrunk_rate, pre_void.shrunk_rate, places=12)
+
+        # At and after the void instant the assay disappears from the causal set.
+        post_void = self.corrector.estimate_bin_prior("BIN-BT", "paddy_rice", as_of_ts=2600.0)
+        self.assertEqual(post_void.raw_assay_count, 0)
+        self.assertLess(post_void.shrunk_rate, pre_void.shrunk_rate)
 
     def test_empty_species_falls_back_to_default_prior_without_zero_division(self) -> None:
         prior = self.corrector.estimate_bin_prior("BIN-NEW", "soybean", as_of_ts=10000.0)

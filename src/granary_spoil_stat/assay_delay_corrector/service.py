@@ -6,6 +6,7 @@ from typing import Sequence
 from granary_spoil_stat.assay_delay_corrector.contracts import (
     AssayCorrectorError,
     BinRiskPrior,
+    BinRiskPriorBounds,
     RetroactiveAlignmentResult,
 )
 from granary_spoil_stat.bin_sensor_ingestor.contracts import GrainType
@@ -80,27 +81,15 @@ class AssayDelayCorrector:
         rate = max(0.0, min(1.0, weighted_pos / sum_w))
         return rate, ess
 
-    def estimate_bin_prior(
+    def _build_prior(
         self,
         bin_id: str,
-        grain_type: GrainType | str,
+        grain: GrainType,
         as_of_ts: float,
+        token: StateEpochToken,
+        params: dict[str, float],
+        species_assays: Sequence[AssayRevisionEntry],
     ) -> BinRiskPrior:
-        if not bin_id:
-            raise AssayCorrectorError("bin_id is required")
-        grain = GrainType.parse(grain_type)
-        token, params = self._sync_epoch()
-        bucket_ts = int(round(float(as_of_ts)))
-        cache_key = (bin_id, grain.value, bucket_ts)
-        cached = self._prior_cache.get(cache_key)
-        if cached is not None:
-            return cached
-
-        species_assays = self._wal.list_assay_revisions(
-            grain_type=grain.value,
-            as_of_ts=as_of_ts,
-            active_only=True,
-        )
         depot_rate, _ = self._stabilized_weighted_rate(
             species_assays,
             min_propensity=params["min_propensity"],
@@ -131,7 +120,7 @@ class AssayDelayCorrector:
         shrunk_logit = _bounded_logit(shrunk_rate)
         logit_offset = max(-3.0, min(3.0, shrunk_logit - base_logit))
 
-        prior = BinRiskPrior(
+        return BinRiskPrior(
             bin_id=bin_id,
             grain_type=grain.value,
             as_of_ts=float(as_of_ts),
@@ -146,9 +135,110 @@ class AssayDelayCorrector:
             effective_sample_size=bin_ess,
             causal_assay_ids=tuple(a.assay_id for a in bin_assays),
         )
+
+    def estimate_bin_prior(
+        self,
+        bin_id: str,
+        grain_type: GrainType | str,
+        as_of_ts: float,
+    ) -> BinRiskPrior:
+        if not bin_id:
+            raise AssayCorrectorError("bin_id is required")
+        grain = GrainType.parse(grain_type)
+        token, params = self._sync_epoch()
+        bucket_ts = int(round(float(as_of_ts)))
+        cache_key = (bin_id, grain.value, bucket_ts)
+        cached = self._prior_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        species_assays = self._wal.list_assay_revisions(
+            grain_type=grain.value,
+            as_of_ts=as_of_ts,
+            active_only=True,
+        )
+        prior = self._build_prior(bin_id, grain, as_of_ts, token, params, species_assays)
         self._prior_cache[cache_key] = prior
-        self._last_bin_rate[bin_id] = shrunk_rate
+        self._last_bin_rate[bin_id] = prior.shrunk_rate
         return prior
+
+    @staticmethod
+    def _with_confirmation(
+        assays: Sequence[AssayRevisionEntry],
+        confirmed: bool,
+    ) -> list[AssayRevisionEntry]:
+        return [
+            AssayRevisionEntry(
+                assay_id=a.assay_id,
+                revision_no=a.revision_no,
+                bin_id=a.bin_id,
+                grain_type=a.grain_type,
+                sample_event_ts=a.sample_event_ts,
+                lab_arrival_ts=a.lab_arrival_ts,
+                mold_cfu_g=a.mold_cfu_g,
+                aflatoxin_ppb=a.aflatoxin_ppb,
+                spoilage_confirmed=confirmed,
+                stratum_propensity=a.stratum_propensity,
+                status=a.status,
+                policy_version=a.policy_version,
+                created_at=a.created_at,
+                reason=a.reason,
+                voided_at_ts=a.voided_at_ts,
+            )
+            for a in assays
+        ]
+
+    def estimate_bin_prior_bounds(
+        self,
+        bin_id: str,
+        grain_type: GrainType | str,
+        as_of_ts: float,
+    ) -> BinRiskPriorBounds:
+        """Envelope of the bin prior over every outcome of the still-pending assays.
+
+        The lower bound assumes every pending receipt comes back negative, the
+        upper bound assumes every one comes back positive; both fold the pending
+        slips into the same propensity-weighted, shrinkage-smoothed estimator so
+        the envelope brackets whatever the late lab reports can induce.
+        """
+        if not bin_id:
+            raise AssayCorrectorError("bin_id is required")
+        grain = GrainType.parse(grain_type)
+        token, params = self._sync_epoch()
+        causal = self._wal.list_assay_revisions(
+            grain_type=grain.value,
+            as_of_ts=as_of_ts,
+            active_only=True,
+        )
+        pending = self._wal.list_pending_assays(as_of_ts, grain_type=grain.value)
+
+        lower = self._build_prior(
+            bin_id,
+            grain,
+            as_of_ts,
+            token,
+            params,
+            [*causal, *self._with_confirmation(pending, False)],
+        )
+        upper = self._build_prior(
+            bin_id,
+            grain,
+            as_of_ts,
+            token,
+            params,
+            [*causal, *self._with_confirmation(pending, True)],
+        )
+        pending_ids = tuple(a.assay_id for a in pending)
+        earliest = min((a.lab_arrival_ts for a in pending), default=None)
+        return BinRiskPriorBounds(
+            bin_id=bin_id,
+            grain_type=grain.value,
+            as_of_ts=float(as_of_ts),
+            lower=lower,
+            upper=upper,
+            pending_assay_ids=pending_ids,
+            earliest_pending_arrival_ts=earliest,
+        )
 
     def realign_after_revision(
         self,

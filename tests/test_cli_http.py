@@ -218,6 +218,85 @@ class TestCliAndHttpApi(unittest.TestCase):
             thread.join(timeout=2.0)
             coord.close()
 
+    def test_cli_replay_check_within_recompute_budget(self) -> None:
+        out = self._run_cli("replay-check", "--items", "150", "--seed", "3")
+        self.assertTrue(out["ok"], msg=f"Replay errors: {out.get('errors')}")
+        self.assertEqual(out["items"], 150)
+        self.assertTrue(out["within_time_budget"])
+        self.assertTrue(out["within_memory_budget"])
+        self.assertEqual(out["errors"], [])
+
+    def test_http_triage_classifies_pending_sensitive_bins(self) -> None:
+        coord = GranarySpoilCoordinator(data_dir=self.data_dir / "srv4")
+        server = create_http_server(coord, host="127.0.0.1", port=0)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            base = f"http://127.0.0.1:{server.server_address[1]}"
+            t0 = 1_760_600_000.0
+            for i in range(16):
+                for bin_id, grain, temp in (
+                    ("BIN-T-CALM", "wheat", 17.0),
+                    ("BIN-T-LIMBO", "corn", 15.0),
+                ):
+                    st_t, _ = _http_json(
+                        f"{base}/api/v1/telemetry",
+                        method="POST",
+                        body={
+                            "bin_id": bin_id,
+                            "grain_type": grain,
+                            "event_ts": t0 + i * 3600,
+                            "arrival_ts": t0 + i * 3600 + 10,
+                            "temp_raw": temp + (i % 3) * 0.05,
+                            "moisture_raw": 12.5 + (i % 4) * 0.04,
+                            "co2_raw": 620.0 + (i % 5) * 3.0,
+                            "grain_tons": 500.0,
+                        },
+                    )
+                    self.assertEqual(st_t, 200)
+            now = t0 + 16 * 3600
+            st_a, _ = _http_json(
+                f"{base}/api/v1/assays",
+                method="POST",
+                body={
+                    "assay_id": "PEND-API-1",
+                    "bin_id": "BIN-T-LIMBO",
+                    "grain_type": "corn",
+                    "sample_event_ts": t0 + 3600 * 10,
+                    "lab_arrival_ts": now + 3600 * 40,
+                    "mold_cfu_g": 4e5,
+                    "aflatoxin_ppb": 20.0,
+                    "spoilage_confirmed": True,
+                    "stratum_propensity": 0.5,
+                },
+            )
+            self.assertEqual(st_a, 200)
+
+            st_tr, triage = _http_json(
+                f"{base}/api/v1/triage",
+                method="POST",
+                body={
+                    "bin_ids": ["BIN-T-CALM", "BIN-T-LIMBO"],
+                    "as_of_ts": now,
+                    "persist_signed": True,
+                },
+            )
+            self.assertEqual(st_tr, 200)
+            self.assertTrue(triage["ok"])
+            signed = {e["bin_id"] for e in triage["sign_now"]}
+            waiting = {e["bin_id"] for e in triage["await_assays"]}
+            self.assertEqual(signed, {"BIN-T-CALM"})
+            self.assertEqual(waiting, {"BIN-T-LIMBO"})
+
+            st_l, ledger = _http_json(f"{base}/api/v1/interventions")
+            self.assertEqual(st_l, 200)
+            self.assertEqual({item["bin_id"] for item in ledger["interventions"]}, {"BIN-T-CALM"})
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2.0)
+            coord.close()
+
 
 if __name__ == "__main__":
     unittest.main()

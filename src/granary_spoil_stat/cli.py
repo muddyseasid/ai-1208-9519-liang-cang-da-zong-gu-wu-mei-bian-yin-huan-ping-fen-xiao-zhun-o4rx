@@ -18,6 +18,7 @@ from granary_spoil_stat.grain_norm_transform import AffineScaleSpec
 from granary_spoil_stat.granary_moment_tracker import RunningScalarMoments
 from granary_spoil_stat.granary_version_wal import VersionConflictError
 from granary_spoil_stat.http_api import create_http_server
+from granary_spoil_stat.replay_harness import run_replay_check
 from granary_spoil_stat.spoilage_prob_calib import (
     stable_log_sum_exp,
     stable_sigmoid,
@@ -135,6 +136,25 @@ def _run_demo(data_dir: Path) -> dict[str, Any]:
                 supersedes_ticket_id=eval_t1["decision"]["ticket_id"],
             )
 
+            # Shift handover with a lab receipt still pending: sign only bins
+            # whose action cannot be flipped by the outstanding verdict.
+            coord.submit_assay(
+                AssayReceiptInput(
+                    assay_id="LAB-W01-PENDING",
+                    bin_id="BIN-W01",
+                    grain_type="wheat",
+                    sample_event_ts=base_ts + 3600 * 70,
+                    lab_arrival_ts=base_ts + 3600 * 140,
+                    mold_cfu_g=3.0e5,
+                    aflatoxin_ppb=18.0,
+                    spoilage_confirmed=True,
+                    stratum_propensity=0.4,
+                )
+            )
+            triage = coord.triage_issuance(
+                ["BIN-W01", "BIN-C09"], as_of_ts=base_ts + 3600 * 80, persist_signed=True
+            )
+
             return {
                 "ok": True,
                 "mode": "demo",
@@ -154,6 +174,17 @@ def _run_demo(data_dir: Path) -> dict[str, Any]:
                     "final_state_epoch": rb["epoch_token"]["state_epoch"],
                 },
                 "re_adjudicated_ticket": re_eval["decision"]["ticket_id"],
+                "shift_handover_triage": {
+                    "sign_now": [e["bin_id"] for e in triage["sign_now"]],
+                    "await_assays": [
+                        {
+                            "bin_id": e["bin_id"],
+                            "pending_assay_ids": e["pending_assay_ids"],
+                            "earliest_pending_arrival_ts": e["earliest_pending_arrival_ts"],
+                        }
+                        for e in triage["await_assays"]
+                    ],
+                },
                 "total_persisted_interventions": len(coord.list_interventions(limit=20)),
                 "quarantine": coord.ingestor.quarantine_summary(),
             }
@@ -369,6 +400,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_fuzz.add_argument("--iterations", type=int, default=40, help="Iteration count.")
     p_fuzz.add_argument("--data-dir", default=None, help="Writable runtime directory.")
 
+    p_replay = sub.add_parser(
+        "replay-check",
+        help="Verify shuffled replay matches per-record recompute within its time/memory budget.",
+    )
+    p_replay.add_argument("--items", type=int, default=600, help="Number of telemetry records.")
+    p_replay.add_argument("--seed", type=int, default=2026, help="Shuffle seed.")
+    p_replay.add_argument("--data-dir", default=None, help="Writable runtime directory.")
+
     p_serve = sub.add_parser("serve", help="Run standard-library HTTP API server.")
     p_serve.add_argument("--host", default="0.0.0.0", help="Bind host.")
     p_serve.add_argument("--port", type=int, default=8000, help="Bind port.")
@@ -392,6 +431,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if payload.get("ok") else 1
     if args.command == "fuzz":
         payload = _run_fuzz(data_dir, seed=args.seed, iterations=args.iterations)
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0 if payload.get("ok") else 1
+    if args.command == "replay-check":
+        payload = run_replay_check(data_dir, items=args.items, seed=args.seed)
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0 if payload.get("ok") else 1
     if args.command == "serve":

@@ -23,6 +23,7 @@ ROUTE_TABLE = [
     {"method": "POST", "path": "/api/v1/assays", "description": "Register late laboratory assay receipt"},
     {"method": "POST", "path": "/api/v1/assays/retract", "description": "Retract assay and refresh causal baselines"},
     {"method": "POST", "path": "/api/v1/evaluate", "description": "Run causal risk calibration and ventilation arbitration"},
+    {"method": "POST", "path": "/api/v1/triage", "description": "Classify bins sign-now vs await-assays while receipts are pending"},
     {"method": "GET", "path": "/api/v1/drift", "description": "Query seasonal sliding-window drift reports"},
     {"method": "GET", "path": "/api/v1/policy", "description": "Read active policy version and history"},
     {"method": "POST", "path": "/api/v1/policy", "description": "Publish new policy version with optimistic lock"},
@@ -195,6 +196,18 @@ class GranaryRequestHandler(BaseHTTPRequestHandler):
                     grain_tons=None if body.get("grain_tons") is None else float(body["grain_tons"]),
                     supersedes_ticket_id=body.get("supersedes_ticket_id"),
                     persist=bool(body.get("persist", True)),
+                )
+                self._send_json(HTTPStatus.OK, {"ok": True, **res})
+                return
+            if path == "/api/v1/triage":
+                bin_ids_raw = body.get("bin_ids")
+                if not isinstance(bin_ids_raw, list) or not bin_ids_raw:
+                    raise ValueError("bin_ids must be a non-empty list")
+                res = coord.triage_issuance(
+                    bin_ids=[str(b) for b in bin_ids_raw],
+                    as_of_ts=float(body["as_of_ts"]),
+                    grain_tons=None if body.get("grain_tons") is None else float(body["grain_tons"]),
+                    persist_signed=bool(body.get("persist_signed", True)),
                 )
                 self._send_json(HTTPStatus.OK, {"ok": True, **res})
                 return

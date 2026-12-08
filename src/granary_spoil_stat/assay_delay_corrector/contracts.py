@@ -43,6 +43,30 @@ class BinRiskPrior:
 
 
 @dataclass(frozen=True)
+class BinRiskPriorBounds:
+    """Optimistic/pessimistic prior envelopes over assays still pending at ``as_of_ts``."""
+
+    bin_id: str
+    grain_type: str
+    as_of_ts: float
+    lower: BinRiskPrior
+    upper: BinRiskPrior
+    pending_assay_ids: tuple[str, ...]
+    earliest_pending_arrival_ts: float | None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "bin_id": self.bin_id,
+            "grain_type": self.grain_type,
+            "as_of_ts": self.as_of_ts,
+            "lower": self.lower.to_dict(),
+            "upper": self.upper.to_dict(),
+            "pending_assay_ids": list(self.pending_assay_ids),
+            "earliest_pending_arrival_ts": self.earliest_pending_arrival_ts,
+        }
+
+
+@dataclass(frozen=True)
 class RetroactiveAlignmentResult:
     bin_id: str
     grain_type: str
